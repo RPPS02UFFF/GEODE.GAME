@@ -1,0 +1,343 @@
+<!doctype html>
+<html lang="it">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Geode: l'isola dei minatori</title>
+<style>
+body{margin:0;padding:10px;background:#132329;color:#e6f1f2;font:16px system-ui,sans-serif;text-align:center}
+button,input{font:inherit;color:#e6f1f2;background:#1d333bdd;border:2px solid #45cbbd;border-radius:10px;padding:9px;user-select:none;-webkit-user-select:none}
+button:disabled{opacity:.45}
+#game{position:fixed;inset:0;background:#000}
+#view canvas{position:absolute;inset:0;width:100%;height:100%;touch-action:none}
+#hud{position:absolute;top:44px;left:8px;right:8px;margin:0;text-shadow:0 1px 3px #000;pointer-events:none}
+#top{position:absolute;top:4px;right:4px;display:flex;gap:4px}
+#top button{padding:4px 9px}
+#pad{position:absolute;left:8px;bottom:16px;display:grid;grid-template-columns:repeat(3,52px);gap:4px;touch-action:none}
+#act{position:absolute;right:8px;bottom:16px;display:grid;gap:8px}
+#act button{min-width:100px;min-height:54px;touch-action:none}
+.pop{position:absolute;inset:50px 10px 10px;overflow:auto;background:#132329f5;border:3px solid #45cbbd;border-radius:14px;padding:10px;z-index:2}
+#ups{display:grid;grid-template-columns:repeat(auto-fit,minmax(150px,1fr));gap:6px;margin:8px 0}
+#msg{position:relative;z-index:5}
+[hidden]{display:none!important}
+</style>
+</head>
+<body>
+<section id="lobby">
+  <h1>Geode</h1>
+  <p><input id="nick" maxlength="12" placeholder="Il tuo nome"></p>
+  <p><button id="create">Crea stanza</button></p>
+  <p><input id="code" maxlength="5" placeholder="Codice" size="7"> <button id="join">Entra</button></p>
+</section>
+<section id="game" hidden>
+  <div id="view"></div>
+  <p id="hud"></p>
+  <div id="top"><button id="bInv">Zaino (I)</button><button id="bFull">Schermo intero (F)</button></div>
+  <div id="pad">
+    <button data-k="KeyW" style="grid-area:1/2">▲</button><button data-k="KeyA" style="grid-area:2/1">◀</button>
+    <button data-k="KeyS" style="grid-area:2/2">▼</button><button data-k="KeyD" style="grid-area:2/3">▶</button>
+  </div>
+  <div id="act"><button id="bTnt">Dinamite (Q)</button><button id="bUse">Usa (E)</button><button data-k="Space">Scava</button></div>
+  <div id="shop" class="pop" hidden><h2>Negozio</h2><button id="sell"></button><div id="ups"></div><button class="x">Chiudi (E)</button></div>
+  <div id="inv" class="pop" hidden><h2>Zaino e soldi</h2><p id="items" style="white-space:pre-line"></p><button class="x">Chiudi (I)</button></div>
+</section>
+<p id="msg" role="status"></p>
+
+<script src="https://cdn.jsdelivr.net/npm/peerjs@1.5.4/dist/peerjs.min.js"></script>
+<script src="https://cdn.jsdelivr.net/npm/three@0.149.0/build/three.min.js"></script>
+<script>
+// Per aggiornare il gioco modifica queste liste
+const ORES=[['ferro',2,6,0,'#b9785a'],['oro',6,20,1,'#f2c14e'],['cristallo',20,60,3,'#5ff0e0'],
+  ['rubino',60,90,3,'#ff3d6e'],['uranio',150,200,5,'#8dff3d'],['stellare',400,400,7,'#c59bff']]
+  .map(([name,value,hp,need,color])=>({name,value,hp,need,color}));
+const UPGRADES=[['pick','Piccone (+danno)',30,10],['arm','Braccio veloce',60,6],['bag','Zaino +15',40,20],
+  ['boots','Stivali',80,8],['reach','Braccio lungo',120,5],['luck','Fortuna (doppio minerale)',150,8],
+  ['trade','Mercante (+15% vendite)',200,10],['lamp','Lampada frontale',50,5],['cart','Carrello turbo',90,5],
+  ['mole','Talpa (+1/s)',200,20],['drill','Trivella (+8/s)',1500,20],['tnt','Dinamite',150,99]]
+  .map(([id,name,cost,max])=>({id,name,cost,max}));
+const RESERVE=15; // minerali in ogni roccia: alzalo per partite più lunghe
+const ROCKS=[], SHOP={x:10,z:0}, ROCKET={x:0,z:-12};
+const $=id=>document.getElementById(id), SAVE='geode-v3';
+let coins=0,owned={},hp=[],left=[],level=0,fly=0,list=[],you=0,code='';
+let host=false,conn=null,conns=[],self;
+const lv=id=>owned[id]||0, cap=()=>15+lv('bag')*15;
+const price=u=>u.id==='tnt'?u.cost:Math.ceil(u.cost*1.7**lv(u.id));
+const dist=(a,x,z)=>Math.hypot(a.x-x,a.z-z), sum=b=>b.reduce((s,n)=>s+n,0);
+const newPlayer=n=>({n,x:6,z:3,bag:[0,0,0,0,0,0],last:0});
+function layout(){ROCKS.length=0;
+  if(!level)for(let i=0;i<96;i++){const c=i%12;ROCKS.push([-122+c*7.2+Math.sin(i*7)*2,-28+(i/12|0)*8+Math.cos(i*5)*2,c<4?2:c<8?1:0])}
+  else for(let i=0;i<120;i++){const d=18+Math.sqrt(i)*5.5;ROCKS.push([Math.cos(i*2.4)*d,Math.sin(i*2.4)*d,i<40?3:i<80?4:5])}}
+function reset(){layout();left=ROCKS.map(()=>RESERVE);hp=ROCKS.map(q=>ORES[q[2]].hp)}
+const target=a=>ROCKS.findIndex((q,i)=>left[i]>0&&dist(a,q[0],q[1])<2.4+lv('reach')*.3);
+const done=()=>left.length>0&&left.every(n=>!n);
+const save=()=>{try{localStorage.setItem(SAVE,JSON.stringify({coins,owned,code,level,left,hp,bag:self&&self.bag}))}catch(e){}};
+function dig(p,i,d){const t=ROCKS[i][2], room=cap()-sum(p.bag);
+  hp[i]=Math.max(0,hp[i]-d);if(hp[i])return;
+  if(room<1){hp[i]=1;return}
+  left[i]--;hp[i]=ORES[t].hp;p.bag[t]+=Math.min(room,Math.random()<lv('luck')*.1?2:1)}
+// solo chi ospita cambia lo stato, controllando le distanze
+function apply(p,a){
+  if(a.t==='pos'){if(Number.isFinite(a.x)&&Number.isFinite(a.z)){p.x=a.x;p.z=a.z}return}
+  const near=dist(p,SHOP.x,SHOP.z)<6;
+  if(a.t==='mine'&&Date.now()-p.last>340-30*lv('arm')){p.last=Date.now();const i=target(p);
+    if(i>=0&&lv('pick')>=ORES[ROCKS[i][2]].need)dig(p,i,1+lv('pick')*2)}
+  if(a.t==='tnt'&&lv('tnt')){owned.tnt--;ROCKS.forEach((q,i)=>{if(left[i]&&dist(p,q[0],q[1])<8&&lv('pick')>=ORES[q[2]].need)dig(p,i,200)})}
+  if(a.t==='fly'&&!level&&!fly&&done()&&dist(p,ROCKET.x,ROCKET.z)<5)fly=10;
+  if(a.t==='sell'&&near){coins+=Math.round(p.bag.reduce((s,n,i)=>s+n*ORES[i].value,0)*(1+lv('trade')*.15));p.bag=p.bag.map(()=>0);save()}
+  if(a.t==='buy'&&near){const u=UPGRADES.find(u=>u.id===a.id);
+    if(u&&lv(u.id)<u.max&&coins>=price(u)){coins-=price(u);owned[u.id]=lv(u.id)+1;save()}}
+}
+const act=a=>{if(host)apply(self,a);else if(conn&&conn.open)conn.send(a)};
+$('sell').onclick=()=>act({t:'sell'});
+UPGRADES.forEach(u=>{const b=document.createElement('button');b.id='u-'+u.id;b.onclick=()=>act({t:'buy',id:u.id});$('ups').append(b)});
+
+// ---------- scena 3D ----------
+let r,scene,cam,me={x:6,z:3};
+const mats={}, mat=c=>mats[c]||(mats[c]=new THREE.MeshStandardMaterial({color:c,roughness:.8}));
+const mesh=(g,c,x=0,y=0,z=0,parent=scene)=>{const m=new THREE.Mesh(g,mat(c));m.position.set(x,y,z);parent.add(m);return m};
+const box=(w,h,d)=>new THREE.BoxGeometry(w,h,d), cone=(a,h,s)=>new THREE.ConeGeometry(a,h,s);
+function label(text,parent,y,w=2){const c=document.createElement('canvas');c.width=256;c.height=64;
+  const g=c.getContext('2d');g.font='bold 36px system-ui';g.textAlign='center';g.lineWidth=6;
+  g.strokeText(text,128,44);g.fillStyle='#fff';g.fillText(text,128,44);
+  const s=new THREE.Sprite(new THREE.SpriteMaterial({map:new THREE.CanvasTexture(c),depthTest:false}));
+  s.position.y=y;s.scale.set(w,w/4,1);parent.add(s);return s}
+const miners=[],rocks=[],clouds=[];let pick,canvas,yaw=Math.PI/2,pitch=-.1;
+const ball=(s,c,x,y,z,parent,sy=1)=>{const m=mesh(new THREE.SphereGeometry(s,16,12),c,x,y,z,parent);m.scale.y=sy;return m};
+const cyl=(a,b,h,c,x,y,z,parent)=>mesh(new THREE.CylinderGeometry(a,b,h,16),c,x,y,z,parent);
+const cap3=(a,h,c,x,y,z,parent)=>mesh(new THREE.CapsuleGeometry(a,h,4,12),c,x,y,z,parent);
+const group=(x,y,z,parent=scene)=>{const g=new THREE.Group();g.position.set(x,y,z);parent.add(g);return g};
+function pickaxe(parent){const g=group(0,0,0,parent);
+  cyl(.035,.045,.8,'#8a5a3b',0,.3,0,g);
+  const head=mesh(new THREE.TorusGeometry(.3,.05,8,16,Math.PI*.7),'#b9c6cc',0,.4,0,g);
+  head.rotation.set(0,Math.PI/2,Math.PI*.15);return g}
+function build(){
+  r=new THREE.WebGLRenderer({antialias:true,powerPreference:'low-power'});
+  r.setSize(480,520,false);canvas=r.domElement;$('view').append(canvas);
+  scene=new THREE.Scene();scene.background=new THREE.Color('#9fd6ee');scene.fog=new THREE.Fog('#9fd6ee',25,70);
+  cam=new THREE.PerspectiveCamera(70,480/520,.1,120);cam.rotation.order='YXZ';scene.add(cam);
+  const sun=new THREE.DirectionalLight('#ffe8c0',.9);sun.position.set(6,10,4);
+  scene.add(sun,new THREE.HemisphereLight('#dff4ff','#7a5a40',.75));
+  cyl(90,90,.1,'#2f8fae',0,-1,0);
+  cyl(22,21,1,'#ead59a',0,-.55,0);cyl(20,20.4,.2,'#74a85c',0,-.1,0);
+  cyl(8,8,.04,'#9a866f',-12,.01,0);
+  // colline della miniera e ingresso
+  [[-21,0,5,1.3],[-19,-8,4,1],[-19,8,4,1],[-17,-12,2.5,.9],[-17,12,2.5,.9]].forEach(([x,z,s,k])=>ball(s,'#77707c',x,0,z,scene,k));
+  const e=group(-16.2,0,0);e.rotation.y=Math.PI/2;
+  mesh(new THREE.TorusGeometry(1.7,.25,10,24,Math.PI),'#8a5a3b',0,.6,0,e);
+  mesh(new THREE.CircleGeometry(1.6,24),'#1b141a',0,.6,-.1,e);
+  // binari e carrello
+  for(let i=0;i<14;i++)cap3(.07,1.1,'#6b4a36',-15.5+i*.6,.06,0).rotation.x=Math.PI/2;
+  [-.4,.4].forEach(z=>cyl(.05,.05,8.4,'#596066',-11.6,.14,z).rotation.z=Math.PI/2);
+  cartA=group(-9,.3,0);const k=cartA;mesh(box(1.1,.6,.9),'#7d8a93',0,.35,0,k);
+  [[-.4,-.45],[.4,-.45],[-.4,.45],[.4,.45]].forEach(([x,z])=>cyl(.18,.18,.1,'#33373b',x,0,z,k).rotation.x=Math.PI/2);
+  [-.3,0,.3].forEach((x,i)=>ball(.22,ORES[i].color,x,.7,0,k));
+  // negozio con tenda, finestre, barili e mercante
+  const s=group(SHOP.x+2,0,SHOP.z);
+  mesh(box(3,2.6,4),'#e0ab72',0,1.3,0,s);
+  cyl(2.3,2.3,4.4,'#a8405f',0,2.6,0,s).rotation.x=Math.PI/2;
+  for(let i=0;i<9;i++)cap3(.24,.7,i%2?'#f4ecdf':'#d9534f',-1.95,2.15,-1.8+i*.45,s).rotation.z=1.1;
+  cyl(.45,.45,.1,'#8fd0e8',-1.5,1.5,1.3,s).rotation.z=Math.PI/2;
+  mesh(box(.8,.9,2.2),'#8a5a3b',-2,.45,-.4,s);
+  cap3(.3,.5,'#3f6fb5',-1.6,1,-.4,s);ball(.3,'#e8b48c',-1.6,1.8,-.4,s);ball(.32,'#5a3a28',-1.57,1.98,-.4,s,.6);
+  [[-1.9,2.4],[-2.5,1.8],[-1.9,-2.4]].forEach(([x,z])=>{cyl(.35,.35,.8,'#9a6a45',x,.4,z,s);
+    mesh(new THREE.TorusGeometry(.36,.04,6,16),'#444a4f',x,.55,z,s).rotation.x=Math.PI/2});
+  [-2,1.2].forEach(z=>ball(.16,'#ffd877',-2.2,1.9,z,s));
+  label('NEGOZIO',s,4.8,4);
+  // alberi, cespugli, ciottoli, fiori, nuvole
+  for(let i=0;i<34;i++){const a=i*2.4,d=13+i%6*1.2,x=Math.cos(a)*d,z=Math.sin(a)*d;
+    if(x<-7||(x>6&&Math.abs(z)<5))continue;
+    cyl(.14,.22,1.4,'#7a5236',x,.7,z);
+    ball(.9,'#4c9155',x,1.8,z);ball(.65,'#5fa862',x+.55,2.2,z);ball(.55,'#3f7d4a',x-.4,2.4,z+.3)}
+  for(let i=0;i<90;i++){const a=i*1.7,d=3+(i*7%16),x=Math.cos(a)*d,z=Math.sin(a)*d;
+    if(x<-7)continue;
+    ball(i%3?.07:.2,['#f4f0ff','#f2a0c0','#8d8a86'][i%3],x,.07,z,scene,.7)}
+  for(let i=0;i<8;i++){const g=group(Math.cos(i)*30,13+i%3,Math.sin(i*2.3)*30);
+    [0,1.4,-1.4].forEach(x=>ball(x?1:1.5,'#ffffff',x,0,0,g,.6));clouds.push(g)}
+  ['#e0533d','#3d7be0','#9b59d0','#f08a24'].forEach(c=>{const g=group(0,0,0);
+    cap3(.3,.45,c,0,.8,0,g);[-.15,.15].forEach(x=>cap3(.11,.25,'#3a4250',x,.23,0,g));
+    ball(.3,'#e8b48c',0,1.5,0,g);[-.1,.1].forEach(x=>ball(.045,'#222222',x,1.53,.28,g));
+    ball(.33,'#f2c14e',0,1.66,0,g,.65);ball(.08,'#fff6c0',0,1.72,.32,g);
+    cap3(.09,.35,c,-.4,.85,0,g);
+    g.arm=group(.4,1,0,g);cap3(.09,.35,c,0,-.1,.1,g.arm).rotation.x=-.8;pickaxe(g.arm).position.z=.35;
+    miners.push(g)});
+  // il piccone che tieni in mano
+  pick=group(.34,-.5,-.75,cam);pickaxe(pick);ball(.09,'#e8b48c',0,0,0,pick);
+  // guardati attorno trascinando, o col mouse dopo un clic
+  let px,py,id=null;
+  const look=(dx,dy,s)=>{yaw-=dx*s;pitch=Math.max(-1,Math.min(.8,pitch-dy*s))};
+  canvas.style.touchAction='none';
+  canvas.onpointerdown=e=>{if(e.pointerType==='mouse'&&canvas.requestPointerLock){canvas.requestPointerLock();return}
+    id=e.pointerId;px=e.clientX;py=e.clientY;canvas.setPointerCapture(id)};
+  canvas.onpointermove=e=>{if(e.pointerId!==id)return;look(e.clientX-px,e.clientY-py,.008);px=e.clientX;py=e.clientY};
+  canvas.onpointerup=canvas.onpointercancel=()=>id=null;
+  addEventListener('mousemove',e=>{if(document.pointerLockElement===canvas)look(e.movementX,e.movementY,.0025)});
+}
+
+// ---------- comandi ----------
+const keys=new Set(), arrows={ArrowUp:'KeyW',ArrowLeft:'KeyA',ArrowDown:'KeyS',ArrowRight:'KeyD'};
+addEventListener('keydown',e=>{if($('game').hidden)return;const k=arrows[e.code]||e.code;
+  if(['KeyW','KeyA','KeyS','KeyD','Space'].includes(k)){keys.add(k);e.preventDefault()}});
+addEventListener('keyup',e=>keys.delete(arrows[e.code]||e.code));
+addEventListener('blur',()=>keys.clear());
+document.querySelectorAll('[data-k]').forEach(b=>{
+  b.onpointerdown=()=>keys.add(b.dataset.k);
+  b.onpointerup=b.onpointerleave=b.onpointercancel=()=>keys.delete(b.dataset.k);
+  b.oncontextmenu=e=>e.preventDefault()});
+
+let last=0,sent=0,dug=0,built=-1,world,cartA,cartB,rocket,flame,lamp,ride=0,island,lights,roof;
+const rnd=i=>Math.abs(Math.sin(i*91.7)*43758)%1;
+function inst(geo,color,n,f){const m=new THREE.InstancedMesh(geo,mat(color),n),o=new THREE.Object3D();
+  for(let i=0;i<n;i++){o.rotation.set(0,0,0);o.scale.set(1,1,1);f(o,i);o.updateMatrix();m.setMatrixAt(i,o.matrix)}
+  m.frustumCulled=false;world.add(m)}
+const sph=s=>new THREE.SphereGeometry(s,10,8), pin=(a,h)=>new THREE.ConeGeometry(a,h,10);
+function makeWorld(){
+  layout();built=level;
+  if(world){scene.remove(world);rocks.forEach(g=>scene.remove(g))}
+  world=group(0,0,0);rocks.length=0;
+  if(!level){
+    // grande caverna con galleria, stalattiti, funghi e lanterne
+    mesh(box(100,.2,70),'#4a3d3a',-80,-.1,0,world);roof=mesh(box(100,.2,70),'#2b2226',-80,10,0,world);
+    mesh(box(16,.2,5),'#4a3d3a',-23,-.08,0,world);
+    inst(sph(3),'#57484a',140,(o,i)=>{const s=i%2?1:-1;
+      if(i<100)o.position.set(-130+i,rnd(i)*3,s*(35+rnd(i+3)));else o.position.set(i<120?-131:-29,rnd(i)*4,(i%20-9.5)*3.8+(i<120?0:s*.1));
+      if(i>=120&&Math.abs(o.position.z)<5)o.position.z=s*7;o.scale.set(1,1.4+rnd(i+7),1)});
+    inst(pin(.5,3),'#6d5a58',260,(o,i)=>{o.position.set(-128+rnd(i)*96,8.5,-33+rnd(i+999)*66);o.rotation.x=Math.PI;o.scale.y=.4+rnd(i+5)});
+    inst(pin(.4,1.4),'#75625c',200,(o,i)=>o.position.set(-128+rnd(i+31)*96,.6,(i%2?1:-1)*(26+rnd(i+41)*8)));
+    inst(sph(.3),'#7fd9c4',160,(o,i)=>{o.position.set(-128+rnd(i+61)*96,.35,-33+rnd(i+71)*66);o.scale.y=.5});
+    inst(new THREE.CylinderGeometry(.07,.07,.35,8),'#e8dcc8',160,(o,i)=>o.position.set(-128+rnd(i+61)*96,.17,-33+rnd(i+71)*66));
+    for(let x=-30;x>-125;x-=9)[-3,3].forEach(z=>{mesh(new THREE.CylinderGeometry(.15,.2,4,10),'#8a5a3b',x,2,z,world);
+      const l=ball(.3,'#ffd877',x,4.2,z,world);l.material=new THREE.MeshBasicMaterial({color:'#ffd877'})});
+    inst(box(.4,.1,1.4),'#6b4a36',45,(o,i)=>o.position.set(-37+i*.6,.04,0));
+    [-.4,.4].forEach(z=>mesh(box(27,.08,.08),'#8d969c',-23,.14,z,world));
+    cartB=group(-36,.3,0,world);mesh(box(1.1,.6,.9),'#7d8a93',0,.35,0,cartB);
+    inst(pin(.09,.45),'#5f9a48',900,(o,i)=>{const d=Math.sqrt(rnd(i))*19,a=rnd(i+500)*7;o.position.set(Math.abs(Math.cos(a)*d)-7,.2,Math.sin(a)*d)});
+    rocket=group(ROCKET.x,0,ROCKET.z,world);
+    mesh(new THREE.CylinderGeometry(1,1.2,4,20),'#eef2f4',0,2.8,0,rocket);mesh(pin(1,2),'#d9534f',0,5.8,0,rocket);
+    ball(.45,'#3d7be0',0,3.6,.85,rocket);
+    for(let i=0;i<4;i++){const f=mesh(box(.15,1.8,1),'#d9534f',0,1,0,rocket);f.rotation.y=i*Math.PI/2;f.translateZ(1.4)}
+    flame=mesh(pin(.8,3),'#ffa62b',0,-.7,0,rocket);flame.rotation.x=Math.PI;
+  }else{
+    island.forEach(o=>o.visible=false);
+    mesh(new THREE.CylinderGeometry(85,80,1,48),'#8b5a86',0,-.5,0,world);
+    inst(new THREE.TorusGeometry(2,.4,8,20),'#704670',90,(o,i)=>{const d=8+rnd(i)*74,a=i*1.9;o.position.set(Math.cos(a)*d,0,Math.sin(a)*d);o.rotation.x=Math.PI/2;o.scale.setScalar(.4+rnd(i+8))});
+    inst(sph(.7),'#3fd6c0',220,(o,i)=>{const d=8+rnd(i+90)*74,a=i*3.1;o.position.set(Math.cos(a)*d,1.5,Math.sin(a)*d);o.scale.setScalar(.3+rnd(i)*.7)});
+    inst(new THREE.CylinderGeometry(.1,.2,1.6,8),'#d8b4e2',220,(o,i)=>{const d=8+rnd(i+90)*74,a=i*3.1;o.position.set(Math.cos(a)*d,.8,Math.sin(a)*d)});
+    inst(sph(.15),'#ffffff',500,(o,i)=>{const a=i*2.4,b=rnd(i)*1.3+.1;o.position.set(Math.cos(a)*Math.cos(b)*100,Math.sin(b)*100,Math.sin(a)*Math.cos(b)*100);o.scale.setScalar(2)});
+    const pl=ball(9,'#f0a35e',40,35,-70,world);mesh(new THREE.TorusGeometry(14,.8,8,40),'#f5d9a8',0,0,0,pl).rotation.x=1.2;
+    const s=group(SHOP.x+2,0,SHOP.z,world);ball(2.6,'#cfd8e3',0,0,0,s);ball(.5,'#ffd877',-2.5,1,0,s);label('NEGOZIO',s,4,4);
+  }
+  ROCKS.forEach(([x,z,t])=>{const g=group(x,0,z);ball(.8,'#8b8590',0,.5,0,g,.85);ball(.45,'#726c78',.6,.25,.2,g);ball(.35,'#9a94a0',-.6,.2,-.3,g);
+    for(let k=0;k<6;k++){const c=mesh(new THREE.CylinderGeometry(0,.16,.6,7),ORES[t].color,Math.sin(k)*.6,.7+k%3*.25,Math.cos(k)*.6,g);c.rotation.set(Math.cos(k)*.7,0,-Math.sin(k)*.7)}
+    rocks.push(g)});
+}
+function size(){if(!r)return;r.setSize(innerWidth,innerHeight,false);cam.aspect=innerWidth/innerHeight;cam.updateProjectionMatrix()}
+addEventListener('resize',size);
+function free(x,z){const shop=Math.abs(x-SHOP.x-2)<2.2&&Math.abs(z)<2.4;
+  if(level)return !shop&&Math.hypot(x,z)<82;
+  return me.x<-20?x>-128&&x<-31&&Math.abs(z)<32:!shop&&x>-17.8&&Math.hypot(x,z)<19.5}
+const context=()=>dist(me,SHOP.x,SHOP.z)<6?'shop':!level&&dist(me,-9,0)<3?'down':!level&&dist(me,-36,0)<3?'up':!level&&dist(me,ROCKET.x,ROCKET.z)<5?'rocket':'';
+function use(){const c=context();$('inv').hidden=true;
+  if(!$('shop').hidden){$('shop').hidden=true;return}
+  if(c==='shop'){$('shop').hidden=false;document.exitPointerLock&&document.exitPointerLock()}
+  if(c==='down')ride=-1;if(c==='up')ride=1;if(c==='rocket')act({t:'fly'})}
+const inv=()=>{$('inv').hidden=!$('inv').hidden;$('shop').hidden=true};
+const full=()=>{const p=document.fullscreenElement?document.exitFullscreen():$('game').requestFullscreen&&$('game').requestFullscreen();if(p)p.catch(()=>{})};
+$('bUse').onclick=use;$('bInv').onclick=inv;$('bFull').onclick=full;$('bTnt').onclick=()=>act({t:'tnt'});
+document.querySelectorAll('.x').forEach(b=>b.onclick=()=>b.parentNode.hidden=true);
+addEventListener('keydown',e=>{if($('game').hidden||e.repeat)return;
+  ({KeyE:use,KeyI:inv,KeyF:full,KeyQ:()=>act({t:'tnt'})}[e.code]||(()=>{}))()});
+
+function loop(t){
+  requestAnimationFrame(loop);
+  if(t-last<33)return;const dt=Math.min((t-last)/1000,.1);last=t;
+  if(!island){island=scene.children.filter(o=>o!==cam&&!o.isLight&&!miners.includes(o));
+    lights=scene.children.filter(o=>o.isLight);lamp=new THREE.PointLight('#ffe2a8',0,20);cam.add(lamp);size()}
+  if(built!==level){if(built>=0)me={x:4,z:3};ride=0;makeWorld()}
+  let x=keys.has('KeyD')-keys.has('KeyA'), z=keys.has('KeyS')-keys.has('KeyW');
+  if(ride){me.x+=ride*dt*(9+lv('cart')*3);me.z=0;
+    if(me.x<=-35){if(ride<0){me.x=-34;ride=0}}else if(ride>0&&me.x>=-10){me.x=-10;ride=0}
+    cartA.position.x=ride?me.x:-9;cartB.position.x=ride?me.x:-36}
+  else if((x||z)&&!fly){const v=(5+lv('boots')*.7)*dt/Math.hypot(x,z),c=Math.cos(yaw),s=Math.sin(yaw),
+    nx=me.x+(x*c+z*s)*v,nz=me.z+(z*c-x*s)*v;if(free(nx,nz)){me.x=nx;me.z=nz}}
+  if(host){self.x=me.x;self.z=me.z}else if(t-sent>100){sent=t;act({t:'pos',x:me.x,z:me.z})}
+  if(keys.has('Space')&&t-dug>360-30*lv('arm')){dug=t;act({t:'mine'})}
+  miners.forEach((m,i)=>{const p=list[i];m.visible=!!p&&i!==you&&!fly;if(!p)return;
+    if(m.name!==p.n){if(m.tag)m.remove(m.tag);m.name=p.n;m.tag=label(p.n,m,2.3)}
+    const dx=p.x-m.position.x,dz=p.z-m.position.z;
+    if(Math.hypot(dx,dz)>.05)m.rotation.y=Math.atan2(dx,dz);
+    if(Math.hypot(dx,dz)>15)m.position.set(p.x,0,p.z);else{m.position.x+=dx*.3;m.position.z+=dz*.3}
+    m.arm.rotation.x=Math.sin(t/200)*.3});
+  rocks.forEach((g,i)=>{g.visible=left[i]>0;g.scale.setScalar(.75+.25*hp[i]/ORES[ROCKS[i][2]].hp)});
+  const under=!level&&me.x<-20, sky=fly?(fly>6?'#9fd6ee':'#05061a'):level?'#140b2e':under?'#1a1216':'#9fd6ee';
+  scene.background.set(sky);scene.fog.color.set(sky);scene.fog.far=under?40:level?110:70;
+  lights.forEach((l,i)=>l.intensity=under?.35:i?.75:.9);
+  lamp.intensity=under?.9+lv('lamp')*.2:0;lamp.distance=16+lv('lamp')*6;
+  if(!level)roof.visible=under;
+  pick.visible=!fly;pick.rotation.x=keys.has('Space')?-.3-Math.abs(Math.sin(t/95))*1.1:-.3;
+  if(!level){flame.visible=!!fly;rocket.position.y=fly?(10-fly)**2*.6:0}
+  if(fly){const y=rocket.position.y;cam.position.set(13,3+y*.6,6);cam.lookAt(ROCKET.x,3+y,ROCKET.z)}
+  else{cam.position.set(me.x,(ride?1.3:1.65)+(x||z||ride?Math.sin(t/90)*.05:0),me.z);cam.rotation.set(pitch,yaw,0)}
+  r.render(scene,cam);hud();
+}
+function hud(){
+  const bag=list[you]?list[you].bag:[0,0,0,0,0,0],tot=sum(bag),i=target(me),o=i<0?null:ORES[ROCKS[i][2]],c=context();
+  const rest=sum(left);
+  $('hud').textContent=fly?`Decollo tra le stelle… ${Math.ceil(fly)}`:`Stanza ${code.toUpperCase()} | Minerali rimasti ${rest}\n`+
+    (c==='shop'?'Premi E per il negozio':c==='down'?'Premi E: scendi in caverna':c==='up'?'Premi E: torna in superficie':
+    c==='rocket'?(done()?'Premi E per decollare!':'Il razzo parte quando finiscono i minerali'):
+    tot>=cap()?'Zaino pieno: vai al negozio':o?(lv('pick')<o.need?`Serve piccone livello ${o.need}`:`${o.name}: ${left[i]} rimasti, ${Math.ceil(100*hp[i]/o.hp)}%`):
+    level?'Esplora il pianeta':'Il carrello porta alle caverne (ovest)');
+  $('hud').style.whiteSpace='pre-line';
+  $('bTnt').textContent=`Dinamite (Q): ${lv('tnt')}`;
+  $('items').textContent=`Monete: ${Math.floor(coins)}\nZaino: ${tot}/${cap()}\n`+ORES.map((o,i)=>`${o.name}: ${bag[i]}`).join('\n');
+  if(c!=='shop')$('shop').hidden=true;
+  $('sell').textContent=`Vendi tutto (${tot}). Monete: ${Math.floor(coins)}`;$('sell').disabled=!tot;
+  UPGRADES.forEach(u=>{const b=$('u-'+u.id),max=lv(u.id)>=u.max,text=`${u.name} [${lv(u.id)}] ${max?'MAX':price(u)+' monete'}`;
+    if(b.textContent!==text)b.textContent=text;b.disabled=max||coins<price(u)});
+}
+
+// ---------- stanze ----------
+function show(){$('lobby').hidden=true;$('game').hidden=false;$('msg').textContent='';build();requestAnimationFrame(loop)}
+function fail(t){$('msg').textContent=t;$('create').disabled=$('join').disabled=false}
+function start(){$('create').disabled=$('join').disabled=true;$('msg').textContent='Connessione in corso…';
+  if(!window.Peer||!window.THREE){fail('Librerie non caricate: controlla la connessione e ricarica.');return false}return true}
+const nick=()=>$('nick').value.trim()||'Minatore';
+
+$('create').onclick=()=>{
+  if(!start())return;
+  try{const s=JSON.parse(localStorage.getItem(SAVE));if(s){({coins,owned,code,level,left,hp}=s);layout();var bag=s.bag}}catch(e){}
+  code=code||Math.random().toString(36).slice(2,7).padEnd(5,'x');
+  const peer=new Peer('geode-'+code);
+  peer.on('open',()=>{if(host)return;host=true;self=newPlayer(nick());list=[self];if(left.length)layout();else reset();if(bag)self.bag=bag;show();save();
+    let ticks=0;
+    setInterval(()=>{coins+=lv('mole')*.1+lv('drill')*.8;if(fly>0){fly-=.1;if(fly<=0){fly=0;level=1;reset();save()}}
+      list=[self,...conns.map(c=>c.p)];
+      conns.forEach((c,i)=>c.open&&c.send({coins,owned,hp,left,level,fly,list,code,you:i+1}));
+      if(++ticks%50===0)save()},100)});
+  peer.on('connection',c=>c.on('open',()=>{
+    if(conns.length>=3){c.send({full:true});setTimeout(()=>c.close(),500);return}
+    c.p=newPlayer(String(c.metadata||'Minatore').slice(0,12));conns.push(c);
+    c.on('data',a=>a&&apply(c.p,a));
+    c.on('close',()=>conns=conns.filter(x=>x!==c));
+  }));
+  peer.on('disconnected',()=>peer.reconnect());
+  peer.on('error',e=>{if(!host)fail(e.type==='unavailable-id'?'La stanza è già aperta in un’altra scheda.':'Connessione non riuscita. Riprova.')});
+};
+$('join').onclick=()=>{
+  const c=$('code').value.trim().toLowerCase();
+  if(c.length!==5){$('msg').textContent='Il codice ha 5 caratteri.';return}
+  if(!start())return;
+  const peer=new Peer();
+  const timer=setTimeout(()=>fail('Nessuna risposta. Controlla il codice e ricarica.'),12000);
+  peer.on('open',()=>{
+    conn=peer.connect('geode-'+c,{metadata:nick(),reliable:true});
+    conn.on('data',d=>{clearTimeout(timer);
+      if(d.full){conn.full=true;fail('La stanza è piena (4 giocatori).');return}
+      ({coins,owned,hp,left,level,fly,list,code,you}=d);if($('game').hidden)show()});
+    conn.on('close',()=>{if(!conn.full)$('msg').textContent='La stanza si è chiusa. Ricarica per rientrare.'});
+  });
+  peer.on('error',()=>{clearTimeout(timer);fail('Stanza non trovata. Controlla il codice.')});
+};
+</script>
+</body>
+</html>
