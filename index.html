@@ -1,0 +1,129 @@
+<!doctype html>
+<html lang="it">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Geode: miniera cooperativa</title>
+<style>
+:root{color-scheme:light dark;--bg:#e8eef0;--panel:#fff;--ink:#17313a;--gem:#0b7a75;--hot:#b0306a}
+@media(prefers-color-scheme:dark){:root{--bg:#132329;--panel:#1d333b;--ink:#e6f1f2;--gem:#45cbbd;--hot:#f27bb0}}
+body{margin:0 auto;max-width:520px;padding:16px;background:var(--bg);color:var(--ink);font:16px system-ui,sans-serif}
+h1,#tot{font-family:Georgia,serif;margin:8px 0}
+#tot{font-size:2.6rem;color:var(--gem);text-align:center}
+button,input{font:inherit;color:inherit;background:var(--panel);border:2px solid var(--gem);border-radius:8px;padding:10px}
+button:disabled{opacity:.45}
+#mine{display:block;margin:16px auto;width:170px;height:170px;border:0;border-radius:0;background:var(--gem);clip-path:polygon(50% 0,93% 25%,93% 75%,50% 100%,7% 75%,7% 25%);color:var(--bg);font-size:1.4rem;touch-action:manipulation}
+#mine:active{transform:scale(.95)}
+#mine:focus-visible{outline:0;background:var(--hot)}
+#shop button{display:block;width:100%;margin:8px 0;text-align:left}
+p,#info{text-align:center}
+[hidden]{display:none!important}
+</style>
+</head>
+<body>
+<h1>Geode</h1>
+<section id="lobby">
+  <p><input id="nick" maxlength="12" placeholder="Il tuo nome"></p>
+  <p><button id="create">Crea stanza</button></p>
+  <p><input id="code" maxlength="5" placeholder="Codice" size="7"> <button id="join">Entra</button></p>
+</section>
+<section id="game" hidden>
+  <div id="info"></div>
+  <div id="tot">0</div>
+  <p id="rate"></p>
+  <button id="mine">Scava</button>
+  <div id="shop"></div>
+  <p><button id="era"></button></p>
+  <p id="who"></p>
+</section>
+<p id="msg" role="status"></p>
+
+<script src="https://cdn.jsdelivr.net/npm/peerjs@1.5.4/dist/peerjs.min.js"></script>
+<script>
+// Per aggiornare il gioco, modifica questa lista (non cambiare gli id già usati)
+const UPGRADES = [
+  {id:'pick',  name:'Piccone affilato', cost:15,   click:1, auto:0},
+  {id:'mole',  name:'Talpa aiutante',   cost:50,   click:0, auto:1},
+  {id:'drill', name:'Trivella',         cost:600,  click:0, auto:10},
+  {id:'lab',   name:'Laboratorio',      cost:8000, click:10,auto:80},
+];
+const SAVE='geode-save', $=id=>document.getElementById(id);
+const fmt=n=>Intl.NumberFormat('it',{notation:n<1e6?'standard':'compact',maximumFractionDigits:n<1e6?0:2}).format(Math.floor(n));
+const fresh=()=>({crystals:0,run:0,era:0,owned:{},code:''});
+let S=fresh(), host=false, conn=null, conns=[], names=[], me='';
+try{S=Object.assign(S,JSON.parse(localStorage.getItem(SAVE)))}catch(e){}
+
+const mult=()=>(1+S.era*.5)*(1+(names.length-1)*.1);
+const power=k=>UPGRADES.reduce((t,u)=>t+(S.owned[u.id]||0)*u[k],k==='click'?1:0)*mult();
+const price=u=>Math.ceil(u.cost*1.15**(S.owned[u.id]||0));
+const gain=n=>{S.crystals+=n;S.run+=n};
+
+// Solo chi ospita la stanza cambia lo stato
+function apply(a){
+  if(a.t==='mine') gain(power('click'));
+  if(a.t==='buy'){const u=UPGRADES.find(u=>u.id===a.id);
+    if(u&&S.crystals>=price(u)){S.crystals-=price(u);S.owned[u.id]=(S.owned[u.id]||0)+1}}
+  if(a.t==='era'&&S.run>=1e6) S={...fresh(),era:S.era+1,code:S.code};
+}
+const act=a=>{if(host){apply(a);render()}else if(conn&&conn.open)conn.send(a)};
+
+UPGRADES.forEach(u=>{const b=document.createElement('button');b.id='u-'+u.id;b.onclick=()=>act({t:'buy',id:u.id});$('shop').append(b)});
+$('mine').onclick=()=>act({t:'mine'});
+$('era').onclick=()=>act({t:'era'});
+
+function render(){
+  $('tot').textContent=fmt(S.crystals)+' ◆';
+  $('rate').textContent=`${fmt(power('click'))} per colpo, ${fmt(power('auto'))} al secondo`;
+  UPGRADES.forEach(u=>{const b=$('u-'+u.id);
+    b.textContent=`${u.name} (${S.owned[u.id]||0}): ${fmt(price(u))} ◆`;b.disabled=S.crystals<price(u)});
+  $('era').textContent=S.run>=1e6?'Nuova era: ricomincia con +50%':`Nuova era: ${fmt(S.run)} di 1 Mln estratti`;
+  $('era').disabled=S.run<1e6;
+  $('info').textContent=`Stanza ${S.code.toUpperCase()}, era ${S.era+1}`;
+  $('who').textContent='In miniera: '+names.join(', ');
+}
+function show(){$('lobby').hidden=true;$('game').hidden=false;$('msg').textContent='';render()}
+function fail(text){$('msg').textContent=text;$('create').disabled=$('join').disabled=false}
+function start(){me=$('nick').value.trim()||'Minatore';$('create').disabled=$('join').disabled=true;$('msg').textContent='Connessione in corso…';
+  if(!window.Peer){fail('Libreria di rete non caricata. Controlla la connessione e ricarica.');return false}return true}
+
+$('create').onclick=()=>{
+  if(!start())return;
+  S.code=S.code||Math.random().toString(36).slice(2,7).padEnd(5,'x');
+  const peer=new Peer('geode-'+S.code);
+  peer.on('open',()=>{host=true;names=[me];show();
+    let last=Date.now(),ticks=0;
+    setInterval(()=>{const now=Date.now();gain(power('auto')*(now-last)/1000);last=now;
+      names=[me,...conns.map(c=>c.nick)];
+      conns.forEach(c=>c.open&&c.send({S,names}));render();
+      if(++ticks%10===0)try{localStorage.setItem(SAVE,JSON.stringify(S))}catch(e){}},200)});
+  peer.on('connection',c=>{
+    c.on('open',()=>{
+      if(conns.length>=3){c.send({full:true});setTimeout(()=>c.close(),500);return}
+      c.nick=String(c.metadata||'Minatore').slice(0,12);c.hits=0;conns.push(c);
+      setInterval(()=>c.hits=0,1000);
+      c.on('data',a=>{if(a&&++c.hits<=20)apply(a)});
+      c.on('close',()=>conns=conns.filter(x=>x!==c));
+    });
+  });
+  peer.on('disconnected',()=>peer.reconnect());
+  peer.on('error',e=>{if(!host)fail(e.type==='unavailable-id'?'La stanza è già aperta in un’altra scheda. Chiudila e riprova.':'Connessione non riuscita. Riprova tra poco.')});
+};
+
+$('join').onclick=()=>{
+  const code=$('code').value.trim().toLowerCase();
+  if(code.length!==5){$('msg').textContent='Il codice ha 5 caratteri.';return}
+  if(!start())return;
+  const peer=new Peer();
+  const timer=setTimeout(()=>{fail('Nessuna risposta. Controlla il codice e ricarica la pagina.')},12000);
+  peer.on('open',()=>{
+    conn=peer.connect('geode-'+code,{metadata:me,reliable:true});
+    conn.on('data',d=>{clearTimeout(timer);
+      if(d.full){conn.full=true;fail('La stanza è piena (4 giocatori).');return}
+      S=d.S;names=d.names;if($('game').hidden)show();else render()});
+    conn.on('close',()=>{if(!conn.full)$('msg').textContent='La stanza si è chiusa. Ricarica la pagina per rientrare.'});
+  });
+  peer.on('error',()=>{clearTimeout(timer);fail('Stanza non trovata. Controlla il codice.')});
+};
+</script>
+</body>
+</html>
